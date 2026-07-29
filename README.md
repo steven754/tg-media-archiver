@@ -1,0 +1,159 @@
+# TG Media Archiver
+
+[English](README.en.md) | 简体中文
+
+可部署在任意Docker Compose主机上的 Telegram 频道媒体归档服务。服务通过用户账号的 Telegram MTProto API（Telethon）同步该账号有权限访问的频道媒体，不需要机器人或频道管理员权限。
+
+## 能力
+
+- 通过 Telegram MTProto API 同步频道历史、从当前消息开始或指定日期后的媒体。
+- 只要已登录账号是频道成员即可同步，不要求该账号是频道管理员。
+- Telegram媒体组使用 `grouped_id` 归档到同一 `album_<grouped_id>` 目录。
+- 普通消息归档到 `message_<message_id>` 目录。
+- PostgreSQL持久化频道、消息、媒体状态与同步记录。
+- Redis + ARQ执行手动任务、定时补偿和失败重试。
+- 每个频道使用Redis分布式锁，避免重复同步。
+- 下载进度实时展示：消息处理量、当前文件名、已下载字节数、文件总字节数和完成比例。
+- 失败下载可在管理页面单独“立即重试”或“取消”；取消后保留失败记录，但不再进入自动重试队列。
+- 管理页面支持账号连接、频道选择、开始、暂停、停止、失败重试和查看运行记录。
+
+## 目录结构
+
+```text
+./data/
+├── sessions/                  Telegram登录会话
+└── logs/
+
+./media/
+└── channel-folder/
+    └── 2026-07-29/
+        ├── album_7234567890/
+        │   ├── 10001_01.jpg
+        │   ├── 10002_01.jpg
+        │   ├── 10003_01.mp4
+        │   └── metadata.json
+        └── message_10004/
+            ├── 10004_01.mp4
+            └── metadata.json
+```
+
+`metadata.json`记录消息ID、媒体类型、发布时间、消息文本和文件名。应用重启、定时同步或失败重试时，均以 PostgreSQL 中的 `频道ID + 消息ID + 媒体序号` 为幂等依据，不会重复下载已完成的文件。
+
+## 部署
+
+1. 在现有 PostgreSQL 创建数据库和用户。例如：
+
+   ```sql
+   CREATE USER tg_media_archiver WITH PASSWORD 'replace-this-password';
+   CREATE DATABASE tg_media_archiver OWNER tg_media_archiver;
+   ```
+
+2. 到 [my.telegram.org/apps](https://my.telegram.org/apps) 创建应用，取得 `api_id` 和 `api_hash`。首次通过网页输入手机号和验证码后，会话保存在挂载的 `data/sessions` 目录。
+
+3. 生成本地Compose覆盖文件：
+
+   ```bash
+   cp compose.local.example.yaml compose.local.yaml
+   ```
+
+   编辑 `compose.local.yaml` 中的以下实际值：
+
+   - 如需Basic Auth，再设置 `APP_AUTH_ENABLED=true` 及 `APP_USERNAME`、`APP_PASSWORD`
+   - PostgreSQL地址、数据库、用户和密码
+   - Redis地址、密码和数据库编号
+   - `TELEGRAM_API_ID`、`TELEGRAM_API_HASH`
+   - 需要时调整基础 `compose.yaml` 中的两个宿主机挂载路径和端口 `18080`
+
+4. 在任意Docker Compose主机的项目目录中执行：
+
+   ```bash
+   docker compose -f compose.yaml -f compose.local.yaml up -d --build
+   ```
+
+5. 访问：
+
+   ```text
+   http://主机IP:18080
+   ```
+
+   页面默认直接进入。点击“连接 Telegram API”后可输入手机号完成 MTProto 登录；新增频道时点击“读取频道”，即可从该账号已加入的频道列表中选择，无需手动查找私有频道 ID。
+
+6. 新增频道后，点击“立即同步”可补拉历史；定时同步会继续处理该账号可见的新消息。首次使用“全部历史”可能耗时较长，建议先用小频道验证目录和账号权限。
+
+## 账号权限
+
+- 服务以网页中登录的 Telegram 个人账号身份访问频道。该账号只需要已加入目标频道，不需要管理员权限。
+- 私有频道必须是该账号已加入的频道；未加入且无访问权限的内容无法通过正规 API 下载。
+- Telegram MTProto API 支持下载正常可访问的较大媒体。
+
+## 下载失败与进度
+
+- 单个文件下载超过 `MEDIA_DOWNLOAD_TIMEOUT_SECONDS`（默认600秒）会标记为失败，不会阻塞后续消息。
+- 失败项会按指数退避自动重试，重试时间和累计次数显示在“失败下载”列表中。
+- 需要马上补拉某个文件时，点击该行的“立即重试”；需要停止该文件的自动重试时，点击“取消”。取消只影响该文件，不影响频道后续同步。
+- 每个频道默认同一时间下载2个文件，且同一时间只同步1个频道。可通过 `MAX_DOWNLOAD_CONCURRENCY` 调整单频道并发；用户账号会话共享一个 SQLite 会话文件，因此 `MAX_ACTIVE_CHANNELS` 固定为1。
+
+## 代理与Telegram访问节奏
+
+若Docker主机无法直连Telegram，可在 `compose.local.yaml` 设置代理：
+
+```yaml
+PROXY_ENABLED: "true"
+PROXY_SCHEME: "socks5" # socks4、socks5或http
+PROXY_HOST: "proxy-host"
+PROXY_PORT: "7890"
+PROXY_USERNAME: ""
+PROXY_PASSWORD: ""
+```
+
+服务镜像已内置 Telethon 所需的异步代理依赖。服务会在并发下载前增加随机间隔；收到Telegram的Flood Wait限制时，会按服务端要求的等待时间延后重试。不要通过提高并发或缩短间隔来规避限流。账号只能同步自己正常有权访问的频道，服务不会绕过受保护内容限制。
+
+若 Docker Desktop 中的容器需要使用 Mac 本机代理，可将 `PROXY_HOST` 设置为 `host.docker.internal`；Linux Docker 通常填写代理服务器在局域网可访问的 IP 或域名。管理页面顶部会显示是否已启用 HTTP/SOCKS 代理。
+
+## 手动控制与实时进度
+
+- **开始**：启用频道并立即把同步任务放入队列。
+- **暂停**：停止后续消息处理；正在下载的当前文件批次会在安全检查点完成，已保存的游标会保留。
+- **停止**：终止本轮同步并保留游标和已下载媒体；下次开始会从上次安全保存的位置继续。
+- **文件级进度**：同步中会显示当前媒体文件及字节进度。消息总数用于扫描参考，文件字节进度才是正在传输的实际进度。
+
+应用或 Worker 重启后，未完成的同步会标记为“已中断”；已完成媒体不会重复下载，重新开始频道即可继续。
+
+## 运维命令
+
+```bash
+docker compose -f compose.yaml -f compose.local.yaml ps
+docker compose -f compose.yaml -f compose.local.yaml logs -f web
+docker compose -f compose.yaml -f compose.local.yaml logs -f worker
+docker compose -f compose.yaml -f compose.local.yaml restart worker
+docker compose -f compose.yaml -f compose.local.yaml down
+```
+
+删除频道只会删除数据库配置和记录，不会删除已经下载到媒体目录的文件。
+
+## 开发验证
+
+无需连接Telegram和数据库的路径规则测试：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+本项目仓库中的 `compose.local.example.yaml` 只提供配置示例。`compose.local.yaml`、`compose.override.yaml` 和 `compose.dev.local.yaml` 均会被 Git 忽略，真实密码、Telegram API 凭据和会话文件不会提交到GitHub。
+
+推送前建议执行：
+
+```bash
+git status --short
+git check-ignore -v compose.local.yaml data/sessions/archive.session media
+```
+
+确认真实凭据只存在于被忽略的本地文件中。不要把 `compose.local.yaml`、`data/sessions/`、`media/`、数据库导出文件或代理密码加入暂存区。
+
+默认不启用网页登录，适合仅在可信局域网中使用。若端口会暴露到不可信网络，请设置 `APP_AUTH_ENABLED=true`，并使用强密码配置 `APP_USERNAME` 与 `APP_PASSWORD`，或者在反向代理处启用访问控制。
+
+## 限制
+
+- 仅同步账号正常有权访问的频道内容。
+- 不尝试绕过 Telegram 的受保护内容限制。
+- 图片和视频以外的文档、音频、贴纸不在当前版本的下载范围内。

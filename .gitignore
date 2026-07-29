@@ -1,0 +1,13 @@
+__pycache__/
+.DS_Store
+*.py[cod]
+.pytest_cache/
+.venv/
+data/
+media/
+*.session
+*.session-journal
+.env
+compose.local.yaml
+compose.override.yaml
+compose.dev.local.yaml

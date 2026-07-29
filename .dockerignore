@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+data
+media
+tests
+compose.local.yaml
+compose.override.yaml
+README.md
+SECURITY.md
+
