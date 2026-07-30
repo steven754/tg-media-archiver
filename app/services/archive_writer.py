@@ -34,6 +34,7 @@ class ArchivePayload:
     source_chat_id: int = 0
     root_post_id: int | None = None
     root_post_sent_at: datetime | None = None
+    root_post_text: str | None = None
 
 
 Downloader = Callable[[Path], Awaitable[Path | None]]
@@ -94,15 +95,27 @@ class ArchiveWriter:
             select(MediaFile).where(MediaFile.message_id == message.id, MediaFile.media_index == 1)
         )
         grouped_folder_id = int(payload.grouped_id) if payload.grouped_id and payload.grouped_id.isdigit() else None
+        root_post_text = payload.root_post_text
+        if payload.source_type == "comment" and payload.root_post_id and not root_post_text:
+            root_message = await session.scalar(
+                select(ArchivedMessage).where(
+                    ArchivedMessage.channel_id == channel.id,
+                    ArchivedMessage.source_type == "channel_post",
+                    ArchivedMessage.telegram_message_id == payload.root_post_id,
+                )
+            )
+            root_post_text = root_message.text if root_message else None
         destination = build_destination(
             channel.folder_name,
             payload.sent_at,
             payload.telegram_message_id,
             grouped_folder_id,
             payload.extension,
+            text=payload.text,
             source_type=payload.source_type,
             root_post_id=payload.root_post_id,
             root_post_sent_at=payload.root_post_sent_at,
+            root_post_text=root_post_text,
         )
         target = self.settings.media_root / destination.relative_path
         if media and media.status == "completed" and target.exists():

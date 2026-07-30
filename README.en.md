@@ -9,7 +9,7 @@ TG Media Archiver is a self-hosted Telegram channel media backup service for any
 - MTProto-only design. No bot token or Bot API is required.
 - Archive media from all history, from now on, or from a selected date.
 - Select public or private channels from the signed-in account's dialog list.
-- Store grouped Telegram media in one `album_<grouped_id>` folder and ordinary messages in `message_<message_id>` folders.
+- Store ordinary messages in sanitized text folders when available, falling back to `message_<message_id>`.
 - Archive photos and videos from the channel's linked discussion comments and associate them with the original channel post.
 - Backfill existing comments once, then use an independent discussion-group cursor to detect new comments on old posts.
 - Persist channels, messages, media state, progress, retry state, and run history in PostgreSQL.
@@ -24,6 +24,7 @@ TG Media Archiver is a self-hosted Telegram channel media backup service for any
 
 ```text
 ./data/
+├── telegram_api.json          # api_id/api_hash saved from the web console
 ├── sessions/                  # Telegram login session, never commit this directory
 └── logs/
 
@@ -35,14 +36,14 @@ TG Media Archiver is a self-hosted Telegram channel media backup service for any
         │   ├── 10002_01.jpg
         │   ├── 10003_01.mp4
         │   └── metadata.json
-        └── message_10004/
+        └── today-ai-tools-update-roundup-issue-1/
             ├── 10004_01.mp4
             ├── metadata.json
             └── comments/
-                ├── comment_21001/
+                ├── comment_this-video-is-useful/
                 │   ├── 21001_01.jpg
                 │   └── metadata.json
-                └── album_8123456789/
+                └── comment_album_8123456789/
                     ├── 21002_01.jpg
                     ├── 21003_01.mp4
                     └── metadata.json
@@ -56,7 +57,9 @@ Each folder contains `metadata.json` with provenance, source chat ID, message ID
 - Telegram stores channel comments in the linked discussion supergroup. The service resolves the relationship between each forwarded discussion root and its original channel post, and ignores unrelated group chat.
 - An initial `all` or `date` sync backfills comments for channel posts in scope. `now` records the current discussion cursor without downloading older comments.
 - Later runs scan the discussion group incrementally, so a new comment on an old channel post is still archived.
-- Comment media is stored under `message_<root-post-id>/comments/comment_<comment-id>`. Comment albums share `comments/album_<grouped_id>`.
+- Single channel-post media uses the sanitized message text as the folder name when available; empty text falls back to `message_<message-id>`. Albums keep `album_<grouped-id>` so one Telegram album is not split across folders.
+- Comment media is stored under `sanitized-root-post-text/comments/comment_<sanitized-comment-text>`; empty comment text falls back to `comment_<comment-id>`. Comment albums share `comments/comment_album_<grouped-id>`.
+- Text folder names remove whitespace, newlines, emoji, avatar-like symbols, and unsupported punctuation. Chinese characters, English letters, digits, underscores, and hyphens are preserved.
 - The signed-in account must be able to open the linked discussion. Deleted, inaccessible, or Telegram-protected media cannot be archived.
 
 ## Prerequisites

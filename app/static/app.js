@@ -51,7 +51,7 @@ function renderChannels(channels) {
       <td><span class="channel-title">${escapeHtml(channel.title)}</span><span class="channel-ref">${escapeHtml(channel.chat_ref)} · ${channel.sync_comments ? "含评论区" : "仅频道"}</span></td>
       <td><span class="channel-ref">${escapeHtml(channel.folder_name)}</span></td>
       <td>${channel.start_mode === "all" ? "全部历史" : channel.start_mode === "now" ? "从现在开始" : `${channel.start_date}之后`}</td>
-      <td>${renderProgress(channel.progress)}</td>
+      <td>${renderProgress(channel.progress, channel)}</td>
       <td title="${escapeHtml(channel.last_error || "")}">${statusDot(channel.status)}</td>
       <td>${formatTime(channel.last_synced_at)}</td>
       <td class="actions-column"><div class="row-actions">
@@ -63,7 +63,8 @@ function renderChannels(channels) {
     </tr>`).join("");
 }
 
-function renderProgress(progress) {
+function renderProgress(progress, channel = null) {
+  if (!progress && channel?.status === "queued") return '<span class="channel-ref">已进入队列，等待当前同步任务完成后开始</span>';
   if (!progress) return '<span class="channel-ref">等待任务</span>';
   const percent = Math.max(0, Math.min(100, progress.progress_percent || 0));
   const total = progress.total_count ?? "?";
@@ -85,7 +86,7 @@ function renderRuns(runs) {
   root.innerHTML = runs.map((run) => `
     <div class="run">
       <div><div class="run-title">${escapeHtml(run.channel_title || "已删除频道")}</div><div class="run-time">${formatTime(run.started_at)} · ${{ manual: "手动", manual_retry: "手动重试", scheduled: "定时" }[run.trigger] || run.trigger}</div></div>
-      <div class="run-stats">主消息 ${run.processed_count}/${run.total_count ?? "?"} · 评论 ${run.comment_processed_count || 0} · 下载 ${run.downloaded_count} · 失败 ${run.failed_count}</div>
+      <div class="run-stats">${run.status === "queued" ? "已进入队列，等待 worker 开始执行" : `主消息 ${run.processed_count}/${run.total_count ?? "?"} · 评论 ${run.comment_processed_count || 0} · 下载 ${run.downloaded_count} · 失败 ${run.failed_count}`}</div>
       <div class="run-status ${run.status}" title="${escapeHtml(run.error || "")}">${statusDot(run.status)}</div>
     </div>`).join("");
 }

@@ -80,12 +80,13 @@ class SyncEngine:
 
             async with self.session_factory() as session:
                 channel = await session.get(Channel, channel_id)
-                if not channel or not channel.enabled:
+                if not channel or (not channel.enabled and not retry_media_id):
                     logger.info("sync skipped because channel is missing or disabled channel=%s", channel_id)
                     return counters
 
                 run = SyncRun(channel_id=channel.id, trigger=trigger, status="running")
                 session.add(run)
+                previous_channel_status = channel.status
                 channel.status = "syncing"
                 channel.last_error = None
                 await session.commit()
@@ -96,6 +97,33 @@ class SyncEngine:
                 await client.connect()
                 if not await client.is_user_authorized():
                     raise RuntimeError("Telegram account is not connected. Complete login in the web console first.")
+
+                if retry_media_id:
+                    interruption = await self._retry_failed_media(
+                        session,
+                        client,
+                        channel,
+                        run.id,
+                        counters,
+                        only_media_id=retry_media_id,
+                        ignore_channel_disabled=True,
+                    )
+                    if interruption:
+                        return await self._finish_interrupted(session, channel, run, counters, interruption)
+                    if channel.enabled:
+                        await self._complete_run(session, channel, run, counters)
+                    else:
+                        channel.status = previous_channel_status
+                        channel.last_synced_at = datetime.now(UTC)
+                        run.status = "completed"
+                        self._copy_counters_to_run(run, counters)
+                        run.finished_at = datetime.now(UTC)
+                        run.current_file_name = None
+                        run.current_file_downloaded_bytes = 0
+                        run.current_file_total_bytes = 0
+                        await session.commit()
+                    logger.info("manual retry completed channel=%s media=%s", channel.id, retry_media_id)
+                    return counters
 
                 interruption = await self._interruption_state(session, channel)
                 if interruption:
@@ -385,6 +413,7 @@ class SyncEngine:
                         source_chat_id=channel.discussion_chat_id or utils.get_peer_id(discussion_entity),
                         root_post_id=post.id,
                         root_post_sent_at=post.date,
+                        root_post_text=getattr(post, "message", None),
                     )
                     for comment, media_type in batch
                 ),
@@ -440,8 +469,8 @@ class SyncEngine:
             min_id=channel.last_comment_message_id,
         )
         counters["comment_total"] += getattr(total, "total", 0) or 0
-        root_cache: dict[int, tuple[int, datetime] | None] = {}
-        pending: list[tuple[Any, str, int, datetime]] = []
+        root_cache: dict[int, tuple[int, datetime, str | None] | None] = {}
+        pending: list[tuple[Any, str, int, datetime, str | None]] = []
 
         async def flush() -> None:
             nonlocal pending
@@ -461,8 +490,9 @@ class SyncEngine:
                         source_chat_id=channel.discussion_chat_id or utils.get_peer_id(discussion_entity),
                         root_post_id=root_post_id,
                         root_post_sent_at=root_post_sent_at,
+                        root_post_text=root_post_text,
                     )
-                    for comment, media_type, root_post_id, root_post_sent_at in batch
+                    for comment, media_type, root_post_id, root_post_sent_at, root_post_text in batch
                 ),
                 return_exceptions=True,
             )
@@ -519,7 +549,7 @@ class SyncEngine:
                 await self._persist_comment_progress(session, run, counters)
                 continue
 
-            pending.append((comment, media_type, root_post[0], root_post[1]))
+            pending.append((comment, media_type, root_post[0], root_post[1], root_post[2]))
             if len(pending) >= self.settings.max_download_concurrency:
                 await flush()
         await flush()
@@ -531,7 +561,7 @@ class SyncEngine:
         channel: Channel,
         discussion_entity: Any,
         root_id: int,
-    ) -> tuple[int, datetime] | None:
+    ) -> tuple[int, datetime, str | None] | None:
         root = await client.get_messages(discussion_entity, ids=root_id)
         forward = getattr(root, "fwd_from", None) if root else None
         post_id = getattr(forward, "channel_post", None)
@@ -544,7 +574,7 @@ class SyncEngine:
             return None
         if channel.telegram_chat_id and source_chat_id != channel.telegram_chat_id:
             return None
-        return post_id, root.date
+        return post_id, root.date, getattr(root, "message", None)
 
     async def _retry_failed_media(
         self,
@@ -554,6 +584,7 @@ class SyncEngine:
         run_id: str,
         counters: dict[str, int],
         only_media_id: str | None = None,
+        ignore_channel_disabled: bool = False,
     ) -> str | None:
         conditions = [
             ArchivedMessage.channel_id == channel.id,
@@ -569,9 +600,10 @@ class SyncEngine:
             .limit(self.settings.max_retries_per_run)
         )
         for media, stored_message in result.all():
-            interruption = await self._interruption_state(session, channel)
-            if interruption:
-                return interruption
+            if not ignore_channel_disabled:
+                interruption = await self._interruption_state(session, channel)
+                if interruption:
+                    return interruption
             source_ref: int | str = stored_message.source_chat_id or channel.chat_ref
             source_entity = await client.get_entity(source_ref)
             remote = await client.get_messages(source_entity, ids=stored_message.telegram_message_id)
@@ -592,6 +624,7 @@ class SyncEngine:
                     source_chat_id=stored_message.source_chat_id,
                     root_post_id=stored_message.root_post_id,
                     root_post_sent_at=stored_message.root_post_sent_at,
+                    root_post_text=stored_message.text if stored_message.source_type == "channel_post" else None,
                 )
                 counters["downloaded" if downloaded else "skipped"] += 1
                 if stored_message.source_type == "comment":
@@ -702,6 +735,7 @@ class SyncEngine:
         source_chat_id: int,
         root_post_id: int | None = None,
         root_post_sent_at: datetime | None = None,
+        root_post_text: str | None = None,
     ) -> bool:
         async with self.session_factory() as session:
             channel = await session.get(Channel, channel_id)
@@ -719,6 +753,7 @@ class SyncEngine:
                     source_chat_id=source_chat_id,
                     root_post_id=root_post_id,
                     root_post_sent_at=root_post_sent_at,
+                    root_post_text=root_post_text,
                 )
                 await session.commit()
                 return downloaded
@@ -749,6 +784,7 @@ class SyncEngine:
         source_chat_id: int = 0,
         root_post_id: int | None = None,
         root_post_sent_at: datetime | None = None,
+        root_post_text: str | None = None,
     ) -> bool:
         grouped_id = str(remote.grouped_id) if getattr(remote, "grouped_id", None) else None
         payload = ArchivePayload(
@@ -763,6 +799,7 @@ class SyncEngine:
             source_chat_id=source_chat_id,
             root_post_id=root_post_id,
             root_post_sent_at=root_post_sent_at,
+            root_post_text=root_post_text,
         )
 
         file_name = payload.original_name or f"message-{payload.telegram_message_id}{payload.extension}"

@@ -20,7 +20,7 @@ from app.db import engine, get_session
 from app.models import ArchivedMessage, Channel, MediaFile, SyncRun
 from app.schemas import ChannelCreate, ChannelUpdate, TelegramCodeRequest, TelegramCodeVerify
 from app.services.archive_paths import slugify_folder
-from app.services.jobs import enqueue_sync_job
+from app.services.jobs import enqueue_sync_job, sync_job_id
 from app.services.redis_lease import RedisLease
 from app.services.telegram_client import (
     list_available_channels,
@@ -105,6 +105,36 @@ def run_payload(run: SyncRun, channel_title: str | None = None) -> dict:
     }
 
 
+def queued_run_payload(channel: Channel) -> dict:
+    """Expose a queued ARQ job in the UI before the worker creates a real SyncRun."""
+    queued_at = channel.updated_at or channel.created_at or datetime.now(UTC)
+    return {
+        "id": f"queued-{channel.id}",
+        "channel_id": channel.id,
+        "channel_title": channel.title,
+        "trigger": "manual",
+        "status": "queued",
+        "total_count": 0,
+        "processed_count": 0,
+        "downloaded_count": 0,
+        "skipped_count": 0,
+        "failed_count": 0,
+        "comment_total_count": 0,
+        "comment_processed_count": 0,
+        "comment_downloaded_count": 0,
+        "comment_skipped_count": 0,
+        "comment_failed_count": 0,
+        "current_message_id": None,
+        "current_file_name": None,
+        "current_file_downloaded_bytes": 0,
+        "current_file_total_bytes": 0,
+        "progress_percent": 0,
+        "error": "已进入队列，等待当前同步任务完成后开始",
+        "started_at": queued_at.isoformat(),
+        "finished_at": None,
+    }
+
+
 def channel_payload(channel: Channel, run: SyncRun | None = None) -> dict:
     return {
         "id": channel.id,
@@ -156,6 +186,18 @@ async def dashboard(session: AsyncSession = Depends(get_session)):
             .limit(12)
         )
     ).all()
+    queued_channels = list(
+        (
+            await session.scalars(
+                select(Channel)
+                .where(Channel.status == "queued")
+                .order_by(Channel.updated_at.desc(), Channel.created_at.desc())
+                .limit(12)
+            )
+        ).all()
+    )
+    run_items = [queued_run_payload(channel) for channel in queued_channels]
+    run_items.extend(run_payload(run, title) for run, title in runs)
     return {
         "metrics": {
             "channels": channel_count,
@@ -164,7 +206,7 @@ async def dashboard(session: AsyncSession = Depends(get_session)):
             "completed_media": completed_media,
             "media_bytes": int(media_bytes),
         },
-        "runs": [run_payload(run, title) for run, title in runs],
+        "runs": run_items[:12],
     }
 
 
@@ -174,7 +216,7 @@ async def list_channels(session: AsyncSession = Depends(get_session)):
     active = list(
         (
             await session.scalars(
-                select(SyncRun).where(SyncRun.status == "running").order_by(SyncRun.started_at.desc())
+                select(SyncRun).where(SyncRun.status.in_(("running", "queued"))).order_by(SyncRun.started_at.desc())
             )
         ).all()
     )
@@ -271,6 +313,7 @@ async def start_channel(channel_id: str, request: Request, session: AsyncSession
 async def change_channel_run_state(
     channel_id: str,
     action: str,
+    request: Request,
     session: AsyncSession,
 ) -> dict[str, bool | str]:
     """Persist a cooperative pause/stop request for the active worker to observe."""
@@ -286,20 +329,33 @@ async def change_channel_run_state(
     else:
         channel.status = "stopping" if active_run else "stopped"
     await session.commit()
-    logger.info("channel %s requested channel=%s active=%s", action, channel_id, bool(active_run))
-    return {"active": bool(active_run), "status": channel.status}
+    cleared_pending = False
+    if not active_run:
+        job_id = sync_job_id(channel_id)
+        queue_name = getattr(request.app.state.redis, "default_queue_name", "arq:queue")
+        await request.app.state.redis.delete(f"arq:job:{job_id}", f"arq:retry:{job_id}")
+        await request.app.state.redis.zrem(queue_name, job_id)
+        cleared_pending = True
+    logger.info(
+        "channel %s requested channel=%s active=%s cleared_pending=%s",
+        action,
+        channel_id,
+        bool(active_run),
+        cleared_pending,
+    )
+    return {"active": bool(active_run), "status": channel.status, "cleared_pending": cleared_pending}
 
 
 @app.post("/api/channels/{channel_id}/pause", status_code=status.HTTP_202_ACCEPTED)
-async def pause_channel(channel_id: str, session: AsyncSession = Depends(get_session)):
+async def pause_channel(channel_id: str, request: Request, session: AsyncSession = Depends(get_session)):
     """Pause future syncs and let an active run finish its current download batch safely."""
-    return await change_channel_run_state(channel_id, "pause", session)
+    return await change_channel_run_state(channel_id, "pause", request, session)
 
 
 @app.post("/api/channels/{channel_id}/stop", status_code=status.HTTP_202_ACCEPTED)
-async def stop_channel(channel_id: str, session: AsyncSession = Depends(get_session)):
+async def stop_channel(channel_id: str, request: Request, session: AsyncSession = Depends(get_session)):
     """Stop the current sync at the next safe checkpoint and keep its saved cursor."""
-    return await change_channel_run_state(channel_id, "stop", session)
+    return await change_channel_run_state(channel_id, "stop", request, session)
 
 
 @app.get("/api/runs")
@@ -376,9 +432,12 @@ async def retry_media(media_id: str, request: Request, session: AsyncSession = D
     media, message, channel = result
     if media.status != "failed":
         raise HTTPException(status_code=404, detail="Retryable media failure not found")
-    if not channel.enabled:
-        raise HTTPException(status_code=409, detail="Enable the channel before retrying a failed download")
     media.next_retry_at = datetime.now(UTC)
+    active_run = await session.scalar(
+        select(SyncRun.id).where(SyncRun.channel_id == channel.id, SyncRun.status == "running").limit(1)
+    )
+    if not active_run:
+        channel.status = "queued"
     await session.commit()
     queued = await enqueue_sync_job(request.app.state.redis, message.channel_id, "manual_retry", media_id)
     logger.info("media retry requested media=%s channel=%s queued=%s", media_id, message.channel_id, queued)
