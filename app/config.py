@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import quote_plus
 
 from arq.connections import RedisSettings
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,8 +27,8 @@ class Settings(BaseSettings):
     postgres_user: str = "tg_media_archiver"
     postgres_password: str = "change-me"
     postgres_ssl: str = "disable"
-    postgres_pool_size: int = Field(default=5, ge=1, le=100)
-    postgres_max_overflow: int = Field(default=5, ge=0, le=100)
+    postgres_pool_size: int = Field(default=5, ge=1)
+    postgres_max_overflow: int = Field(default=5, ge=0)
 
     redis_host: str = "127.0.0.1"
     redis_port: int = 6379
@@ -41,9 +41,10 @@ class Settings(BaseSettings):
     media_root: Path = Path("/media")
     data_root: Path = Path("/app/data")
     sync_interval_minutes: int = Field(default=10, ge=1, le=1440)
-    max_download_concurrency: int = Field(default=2, ge=1, le=8)
-    # One Telegram user session is intentionally serialized to avoid SQLite session-file contention and rate bursts.
-    max_active_channels: int = Field(default=1, ge=1, le=1)
+    max_download_concurrency: int = Field(default=2, ge=1)
+    # Allow aggressive deployments to tune channel concurrency themselves. A single Telegram
+    # account/session can still be bottlenecked by Telegram limits, proxy capacity, and account risk.
+    max_active_channels: int = Field(default=1, ge=1)
     download_delay_min_seconds: float = Field(default=0.4, ge=0, le=60)
     download_delay_max_seconds: float = Field(default=1.2, ge=0, le=60)
     media_download_timeout_seconds: int = Field(default=600, ge=30, le=7200)
@@ -77,17 +78,6 @@ class Settings(BaseSettings):
         if normalized not in {"disable", "require"}:
             raise ValueError("POSTGRES_SSL must be disable or require")
         return normalized
-
-    @model_validator(mode="after")
-    def database_pool_can_support_download_workers(self):
-        # A channel coordinator and every active media download retain a database connection.
-        required_connections = self.max_active_channels * (self.max_download_concurrency + 1) + 1
-        if self.postgres_pool_capacity < required_connections:
-            raise ValueError(
-                "POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW must be at least "
-                f"{required_connections} for the configured download concurrency"
-            )
-        return self
 
     @property
     def database_url(self) -> str:
