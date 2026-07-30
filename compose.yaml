@@ -1,32 +1,35 @@
+# Standalone deployment file. Pull the image from Docker Hub and run:
+#   docker compose up -d
+
+x-app-image: &app-image
+  image: stevensign/tg-media-archiver:latest
+
 x-app-environment: &app-environment
   APP_PORT: "8080"
-  # The console is directly accessible on a trusted LAN. Set true only when Basic Auth is required.
   APP_AUTH_ENABLED: "false"
   APP_USERNAME: "admin"
   APP_PASSWORD: "change-this-before-starting"
   LOG_LEVEL: "INFO"
 
-  # Replace with the address and credentials of your existing PostgreSQL service.
-  POSTGRES_HOST: "192.168.31.6"
+  POSTGRES_HOST: "postgres"
   POSTGRES_PORT: "5432"
   POSTGRES_DATABASE: "tg_media_archiver"
   POSTGRES_USER: "tg_media_archiver"
-  POSTGRES_PASSWORD: "change-this-postgres-password"
+  POSTGRES_PASSWORD: "tg_media_archiver"
   POSTGRES_SSL: "disable"
-  # Every service owns a bounded pool. These defaults satisfy the worker's configured concurrency.
   POSTGRES_POOL_SIZE: "4"
   POSTGRES_MAX_OVERFLOW: "0"
 
-  # Replace with the address and credentials of your existing Redis service.
-  REDIS_HOST: "192.168.31.6"
+  REDIS_HOST: "redis"
   REDIS_PORT: "6379"
   REDIS_PASSWORD: ""
   REDIS_DATABASE: "3"
 
-  # Create these values at https://my.telegram.org/apps.
+  # Optional fallback. The web console can save api_id/api_hash into /app/data/telegram_api.json.
   TELEGRAM_API_ID: "0"
-  TELEGRAM_API_HASH: "replace-with-telegram-api-hash"
+  TELEGRAM_API_HASH: ""
   TELEGRAM_SESSION_NAME: "archive"
+
   MEDIA_ROOT: "/media"
   DATA_ROOT: "/app/data"
   SYNC_INTERVAL_MINUTES: "10"
@@ -41,11 +44,11 @@ x-app-environment: &app-environment
   TELEGRAM_LOCK_TTL_SECONDS: "900"
   TELEGRAM_LOCK_WAIT_SECONDS: "30"
 
-  # Supported values: socks4, socks5, http. Leave PROXY_ENABLED false for direct access.
+  # Supported values: socks4, socks5, http.
   PROXY_ENABLED: "false"
-  PROXY_SCHEME: "socks5"
-  PROXY_HOST: ""
-  PROXY_PORT: "0"
+  PROXY_SCHEME: "http"
+  PROXY_HOST: "host.docker.internal"
+  PROXY_PORT: "7890"
   PROXY_USERNAME: ""
   PROXY_PASSWORD: ""
 
@@ -54,16 +57,53 @@ x-app-volumes: &app-volumes
   - ./media:/media
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tg-media-archiver-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "tg_media_archiver"
+      POSTGRES_USER: "tg_media_archiver"
+      POSTGRES_PASSWORD: "tg_media_archiver"
+    ports:
+      - "15432:5432"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tg_media_archiver -d tg_media_archiver"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: tg-media-archiver-redis
+    restart: unless-stopped
+    ports:
+      - "16379:6379"
+    volumes:
+      - ./data/redis:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   migrate:
-    build: .
-    image: tg-media-archiver:latest
+    <<: *app-image
     container_name: tg-media-archiver-migrate
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     environment: *app-environment
     command: ["alembic", "upgrade", "head"]
-    restart: "no"
 
   web:
-    image: tg-media-archiver:latest
+    <<: *app-image
     container_name: tg-media-archiver-web
     restart: unless-stopped
     depends_on:
@@ -82,7 +122,7 @@ services:
       retries: 3
 
   worker:
-    image: tg-media-archiver:latest
+    <<: *app-image
     container_name: tg-media-archiver-worker
     restart: unless-stopped
     depends_on:

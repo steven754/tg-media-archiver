@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 data/
 media/
+telegram_api.json
 *.session
 *.session-journal
 .env

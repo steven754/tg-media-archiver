@@ -12,6 +12,7 @@ class ChannelCreate(BaseModel):
     start_mode: str = Field(default="all", pattern="^(all|now|date)$")
     start_date: date | None = None
     enabled: bool = True
+    sync_comments: bool = True
 
     @field_validator("chat_ref")
     @classmethod
@@ -31,9 +32,12 @@ class ChannelUpdate(BaseModel):
     enabled: bool | None = None
     start_mode: str | None = Field(default=None, pattern="^(all|now|date)$")
     start_date: date | None = None
+    sync_comments: bool | None = None
 
 
 class TelegramCodeRequest(BaseModel):
+    api_id: int = Field(gt=0)
+    api_hash: str = Field(min_length=16, max_length=128)
     phone: str = Field(min_length=6, max_length=32)
 
 
@@ -54,6 +58,10 @@ class ChannelView(BaseModel):
     enabled: bool
     status: str
     last_message_id: int
+    sync_comments: bool
+    discussion_chat_id: int | None
+    last_comment_message_id: int
+    comments_initialized: bool
     last_synced_at: datetime | None
     last_error: str | None
 
@@ -68,6 +76,11 @@ class RunView(BaseModel):
     downloaded_count: int
     skipped_count: int
     failed_count: int
+    comment_total_count: int
+    comment_processed_count: int
+    comment_downloaded_count: int
+    comment_skipped_count: int
+    comment_failed_count: int
     error: str | None
     started_at: datetime
     finished_at: datetime | None

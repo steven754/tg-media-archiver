@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.db import SessionLocal, engine, get_session
+from app.db import engine, get_session
 from app.models import ArchivedMessage, Channel, MediaFile, SyncRun
 from app.schemas import ChannelCreate, ChannelUpdate, TelegramCodeRequest, TelegramCodeVerify
 from app.services.archive_paths import slugify_folder
@@ -89,6 +89,11 @@ def run_payload(run: SyncRun, channel_title: str | None = None) -> dict:
         "downloaded_count": run.downloaded_count,
         "skipped_count": run.skipped_count,
         "failed_count": run.failed_count,
+        "comment_total_count": run.comment_total_count,
+        "comment_processed_count": run.comment_processed_count,
+        "comment_downloaded_count": run.comment_downloaded_count,
+        "comment_skipped_count": run.comment_skipped_count,
+        "comment_failed_count": run.comment_failed_count,
         "current_message_id": run.current_message_id,
         "current_file_name": run.current_file_name,
         "current_file_downloaded_bytes": run.current_file_downloaded_bytes,
@@ -112,6 +117,10 @@ def channel_payload(channel: Channel, run: SyncRun | None = None) -> dict:
         "enabled": channel.enabled,
         "status": channel.status,
         "last_message_id": channel.last_message_id,
+        "sync_comments": channel.sync_comments,
+        "discussion_chat_id": channel.discussion_chat_id,
+        "last_comment_message_id": channel.last_comment_message_id,
+        "comments_initialized": channel.comments_initialized,
         "last_synced_at": channel.last_synced_at.isoformat() if channel.last_synced_at else None,
         "last_error": channel.last_error,
         "progress": run_payload(run) if run else None,
@@ -190,6 +199,7 @@ async def create_channel(payload: ChannelCreate, session: AsyncSession = Depends
         folder_name=folder_name,
         start_mode=payload.start_mode,
         start_date=payload.start_date,
+        sync_comments=payload.sync_comments,
         enabled=payload.enabled,
         status="idle" if payload.enabled else "paused",
     )
@@ -340,6 +350,7 @@ async def list_failures(limit: int = 100, session: AsyncSession = Depends(get_se
             "channel_id": channel.id,
             "channel_title": channel.title,
             "telegram_message_id": message.telegram_message_id,
+            "source_type": message.source_type,
             "media_type": media.media_type,
             "relative_path": media.relative_path,
             "retry_count": media.retry_count,
@@ -436,7 +447,7 @@ async def telegram_status(request: Request):
 async def available_telegram_channels(request: Request):
     """List visible channels so private IDs need not be found manually."""
     if not settings.telegram_api_configured:
-        raise HTTPException(status_code=409, detail="Configure TELEGRAM_API_ID and TELEGRAM_API_HASH first")
+        raise HTTPException(status_code=409, detail="请先在“连接 Telegram API”中填写 api_id 和 api_hash")
     lease = await acquire_telegram_lease(request)
     try:
         channels = await list_available_channels(settings)
@@ -453,11 +464,7 @@ async def available_telegram_channels(request: Request):
 
 @app.post("/api/telegram/request-code")
 async def telegram_request_code(payload: TelegramCodeRequest, request: Request):
-    if not settings.telegram_api_configured:
-        raise HTTPException(
-            status_code=409,
-            detail="Configure TELEGRAM_API_ID and TELEGRAM_API_HASH in Compose before connecting a Telegram account",
-        )
+    settings.save_telegram_credentials(payload.api_id, payload.api_hash)
     lease = await acquire_telegram_lease(request)
     try:
         pending_login = await request_login_code(settings, payload.phone)
@@ -486,7 +493,7 @@ async def telegram_verify_code(payload: TelegramCodeVerify, request: Request):
     if not settings.telegram_api_configured:
         raise HTTPException(
             status_code=409,
-            detail="Configure TELEGRAM_API_ID and TELEGRAM_API_HASH in Compose before connecting a Telegram account",
+            detail="请先填写 api_id 和 api_hash 并发送验证码",
         )
     lease = await acquire_telegram_lease(request)
     try:

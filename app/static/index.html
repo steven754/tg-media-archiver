@@ -72,8 +72,8 @@
         </div>
         <aside class="archive-note">
           <p class="eyebrow">ARCHIVE LAYOUT</p>
-          <code>/media/频道/日期/album_grouped_id/</code>
-          <p>媒体组按<code>grouped_id</code>归档；普通消息按消息ID归档。</p>
+          <code>/media/频道/日期/message_主消息ID/comments/</code>
+          <p>频道媒体保持原目录结构；评论区媒体归档到对应主消息的<code>comments</code>目录。</p>
           <div class="legend">
             <span><i class="dot dot-green"></i>已完成</span>
             <span><i class="dot dot-orange"></i>需处理</span>
@@ -119,6 +119,7 @@
           </label>
           <label id="start-date-wrap" class="is-hidden">起始日期<input name="start_date" id="start-date" type="date" /></label>
         </div>
+        <label class="toggle"><input name="sync_comments" type="checkbox" checked /><span>同步关联评论区中的图片和视频</span></label>
         <label class="toggle"><input name="enabled" type="checkbox" checked /><span>创建后立即启用同步</span></label>
         <p id="channel-error" class="form-error" aria-live="polite"></p>
         <div class="dialog-actions"><button value="cancel" class="button button-muted" type="submit" formnovalidate>取消</button><button id="save-channel" class="button button-primary" type="button">保存频道</button></div>
@@ -131,8 +132,10 @@
           <div><p class="eyebrow">TELEGRAM SESSION</p><h2>连接账号</h2></div>
           <button class="dialog-close" value="cancel" aria-label="关闭" type="submit" formnovalidate>X</button>
         </div>
+        <label>App api_id<input name="api_id" inputmode="numeric" placeholder="例如：123456" required /></label>
+        <label>App api_hash<input name="api_hash" placeholder="从 my.telegram.org/apps 获取" required /></label>
         <label>手机号<input name="phone" inputmode="tel" placeholder="+8613800000000" required /></label>
-        <p id="telegram-api-hint" class="form-hint is-hidden">请先在 Compose 中配置 <code>TELEGRAM_API_ID</code> 和 <code>TELEGRAM_API_HASH</code>，再连接账号。</p>
+        <p id="telegram-api-hint" class="form-hint">api_id 和 api_hash 会保存到挂载的 <code>data/telegram_api.json</code>，容器重启后仍可继续使用。</p>
         <div class="code-row"><label>验证码<input name="code" inputmode="numeric" placeholder="收到后填写" /></label><button id="send-code" class="button button-muted" type="button">发送验证码</button></div>
         <label>二次验证密码<input name="password" type="password" placeholder="未启用可留空" /></label>
         <p id="login-error" class="form-error" aria-live="polite"></p>

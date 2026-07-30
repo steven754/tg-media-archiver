@@ -30,6 +30,10 @@ class ArchivePayload:
     media_type: str
     original_name: str | None
     extension: str
+    source_type: str = "channel_post"
+    source_chat_id: int = 0
+    root_post_id: int | None = None
+    root_post_sent_at: datetime | None = None
 
 
 Downloader = Callable[[Path], Awaitable[Path | None]]
@@ -53,13 +57,32 @@ class ArchiveWriter:
         message = await session.scalar(
             select(ArchivedMessage).where(
                 ArchivedMessage.channel_id == channel.id,
+                ArchivedMessage.source_type == payload.source_type,
+                ArchivedMessage.source_chat_id == payload.source_chat_id,
                 ArchivedMessage.telegram_message_id == payload.telegram_message_id,
             )
         )
+        # Rows created before comment support used source_chat_id=0. Adopt them instead of
+        # downloading existing channel media again after the migration.
+        if message is None and payload.source_type == "channel_post" and payload.source_chat_id:
+            message = await session.scalar(
+                select(ArchivedMessage).where(
+                    ArchivedMessage.channel_id == channel.id,
+                    ArchivedMessage.source_type == "channel_post",
+                    ArchivedMessage.source_chat_id == 0,
+                    ArchivedMessage.telegram_message_id == payload.telegram_message_id,
+                )
+            )
+            if message is not None:
+                message.source_chat_id = payload.source_chat_id
         if message is None:
             message = ArchivedMessage(
                 channel_id=channel.id,
                 telegram_message_id=payload.telegram_message_id,
+                source_type=payload.source_type,
+                source_chat_id=payload.source_chat_id,
+                root_post_id=payload.root_post_id,
+                root_post_sent_at=payload.root_post_sent_at,
                 grouped_id=payload.grouped_id,
                 sent_at=payload.sent_at,
                 text=payload.text,
@@ -77,6 +100,9 @@ class ArchiveWriter:
             payload.telegram_message_id,
             grouped_folder_id,
             payload.extension,
+            source_type=payload.source_type,
+            root_post_id=payload.root_post_id,
+            root_post_sent_at=payload.root_post_sent_at,
         )
         target = self.settings.media_root / destination.relative_path
         if media and media.status == "completed" and target.exists():
@@ -162,6 +188,9 @@ class ArchiveWriter:
                 logger.warning("metadata manifest is unreadable path=%s", metadata_path)
         item = {
             "message_id": message.telegram_message_id,
+            "source_type": message.source_type,
+            "source_chat_id": message.source_chat_id,
+            "root_post_id": message.root_post_id,
             "grouped_id": message.grouped_id,
             "sent_at": message.sent_at.isoformat(),
             "text": message.text,
@@ -169,8 +198,13 @@ class ArchiveWriter:
             "file": Path(media.relative_path).name,
             "size": media.file_size,
         }
-        entries = [entry for entry in payload.get("items", []) if entry.get("message_id") != item["message_id"]]
+        entries = [
+            entry
+            for entry in payload.get("items", [])
+            if (entry.get("source_chat_id"), entry.get("message_id"))
+            != (item["source_chat_id"], item["message_id"])
+        ]
         entries.append(item)
-        entries.sort(key=lambda value: value["message_id"])
+        entries.sort(key=lambda value: (value.get("source_chat_id", 0), value["message_id"]))
         payload["items"] = entries
         metadata_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

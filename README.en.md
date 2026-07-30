@@ -10,6 +10,8 @@ TG Media Archiver is a self-hosted Telegram channel media backup service for any
 - Archive media from all history, from now on, or from a selected date.
 - Select public or private channels from the signed-in account's dialog list.
 - Store grouped Telegram media in one `album_<grouped_id>` folder and ordinary messages in `message_<message_id>` folders.
+- Archive photos and videos from the channel's linked discussion comments and associate them with the original channel post.
+- Backfill existing comments once, then use an independent discussion-group cursor to detect new comments on old posts.
 - Persist channels, messages, media state, progress, retry state, and run history in PostgreSQL.
 - Run manual jobs, scheduled syncs, and retries with Redis and ARQ.
 - Prevent duplicated work with per-channel and Telegram-session Redis leases.
@@ -35,57 +37,63 @@ TG Media Archiver is a self-hosted Telegram channel media backup service for any
         │   └── metadata.json
         └── message_10004/
             ├── 10004_01.mp4
-            └── metadata.json
+            ├── metadata.json
+            └── comments/
+                ├── comment_21001/
+                │   ├── 21001_01.jpg
+                │   └── metadata.json
+                └── album_8123456789/
+                    ├── 21002_01.jpg
+                    ├── 21003_01.mp4
+                    └── metadata.json
 ```
 
-Each folder contains `metadata.json` with message metadata and archived filenames. The database unique key `(channel ID, message ID, media index)` makes the archive idempotent: completed files are not downloaded again after a restart or retry.
+Each folder contains `metadata.json` with provenance, source chat ID, message ID, root channel post ID, and archived filenames. Channel posts and discussion comments have separate source identities, so completed files are not downloaded again after a restart, incremental run, or retry.
+
+## Discussion Comment Sync
+
+- New channel configurations enable linked-comment synchronization by default.
+- Telegram stores channel comments in the linked discussion supergroup. The service resolves the relationship between each forwarded discussion root and its original channel post, and ignores unrelated group chat.
+- An initial `all` or `date` sync backfills comments for channel posts in scope. `now` records the current discussion cursor without downloading older comments.
+- Later runs scan the discussion group incrementally, so a new comment on an old channel post is still archived.
+- Comment media is stored under `message_<root-post-id>/comments/comment_<comment-id>`. Comment albums share `comments/album_<grouped_id>`.
+- The signed-in account must be able to open the linked discussion. Deleted, inaccessible, or Telegram-protected media cannot be archived.
 
 ## Prerequisites
 
 - Docker Engine with Docker Compose.
-- PostgreSQL and Redis reachable from the application containers.
 - A Telegram application `api_id` and `api_hash` created at [my.telegram.org/apps](https://my.telegram.org/apps).
 - A personal Telegram account that is already a member of the channels to archive.
 
 ## Deployment
 
-1. Create the database and user in PostgreSQL.
+1. Update `compose.yaml` only for deployment options:
 
-   ```sql
-   CREATE USER tg_media_archiver WITH PASSWORD 'replace-this-password';
-   CREATE DATABASE tg_media_archiver OWNER tg_media_archiver;
-   ```
+   - `APP_AUTH_ENABLED`, `APP_USERNAME`, and `APP_PASSWORD` when Basic Auth is needed
+   - `PROXY_ENABLED`, `PROXY_SCHEME`, `PROXY_HOST`, and `PROXY_PORT` when Telegram needs a proxy
+   - Ports `18080`, `15432`, and `16379` when the host already uses them
 
-2. Create your ignored local configuration file.
-
-   ```bash
-   cp compose.local.example.yaml compose.local.yaml
-   ```
-
-3. Update `compose.local.yaml` with your real PostgreSQL, Redis, and Telegram values. Keep this file local.
-
-   ```yaml
-   TELEGRAM_API_ID: "123456"
-   TELEGRAM_API_HASH: "replace-with-your-api-hash"
-   ```
-
-4. Start the stack.
+2. Start with the Docker Hub image.
 
    ```bash
-   docker compose -f compose.yaml -f compose.local.yaml up -d --build
+   docker compose up -d
    ```
 
-5. Open `http://<host-ip>:18080`.
+   To build the image from the current source and start the full stack, run:
 
-   Select **Connect Telegram API**, enter the phone number in international format (for example, `+8613800000000`), then enter the code Telegram sends. Telegram often sends the code to an already signed-in Telegram device before using SMS. Enter the two-step verification password when applicable.
+   ```bash
+   docker compose -f compose-build.yaml up -d --build
+   ```
 
-6. Create a channel. Use **Read channels** to choose a channel already visible to the account, then press **Start** to queue the first sync.
+3. Open `http://<host-ip>:18080`.
 
-The local development-only `compose.dev.local.yaml` is intentionally ignored and is not part of the public deployment instructions.
+   Select **Connect Telegram API**, enter `api_id`, `api_hash`, and the phone number in international format (for example, `+8613800000000`), then enter the code Telegram sends. The `api_id/api_hash` values are saved in the mounted `data/telegram_api.json` file, and the Telegram session is saved under `data/sessions`. Telegram often sends the code to an already signed-in Telegram device before using SMS. Enter the two-step verification password when applicable.
+
+4. Create a channel. Use **Read channels** to choose a channel already visible to the account, then press **Start** to queue the first sync.
 
 ## Proxy Configuration
 
-When the Docker host cannot directly reach Telegram, add proxy settings to the ignored `compose.local.yaml` file:
+When the Docker host cannot directly reach Telegram, set the proxy values in `compose.yaml` or `compose-build.yaml`:
 
 ```yaml
 PROXY_ENABLED: "true"
@@ -104,6 +112,7 @@ The image includes Telethon's asynchronous proxy dependency. The web console sho
 - **Pause** prevents later messages from being processed. An in-flight media batch stops at a safe checkpoint and retains the saved cursor.
 - **Stop** ends the current run at a safe checkpoint while retaining downloaded media and the cursor. The next start resumes from that cursor.
 - **File progress** shows the actual byte transfer for the active media file. Message totals are scan-oriented; file byte progress is the actual transfer progress.
+- **Comment progress** separately reports scanned comments, downloaded comment media, and comment failures for the current run.
 
 If the worker restarts, unfinished runs are marked as `interrupted`. Completed media remains intact, and starting the channel again resumes from its last saved cursor.
 
@@ -128,32 +137,30 @@ Do not increase concurrency or remove delays to evade Telegram limits.
 ## Operations
 
 ```bash
-docker compose -f compose.yaml -f compose.local.yaml ps
-docker compose -f compose.yaml -f compose.local.yaml logs -f web
-docker compose -f compose.yaml -f compose.local.yaml logs -f worker
-docker compose -f compose.yaml -f compose.local.yaml restart worker
-docker compose -f compose.yaml -f compose.local.yaml down
+docker compose ps
+docker compose logs -f web
+docker compose logs -f worker
+docker compose restart worker
+docker compose down
 ```
 
 Deleting a channel removes its database configuration and history records. It does not delete media files from the mounted media directory.
 
 ## GitHub and Security
 
-The repository only contains placeholders in `compose.yaml` and `compose.local.example.yaml`. The following local files and directories are ignored by Git:
+The repository keeps only two Compose files:
 
-- `compose.local.yaml`
-- `compose.override.yaml`
-- `compose.dev.local.yaml`
-- `data/`, Telegram `.session` files, and `media/`
+- `compose.yaml`: pull and run the Docker Hub image.
+- `compose-build.yaml`: build the image from source and run the full stack.
 
-Before pushing, verify that actual credentials and session files are ignored:
+Before pushing, verify that actual credentials, Telegram sessions, and downloaded media are not staged:
 
 ```bash
 git status --short
-git check-ignore -v compose.local.yaml data/sessions/archive.session media
+git check-ignore -v data/telegram_api.json data/sessions/archive.session media
 ```
 
-Never commit a real `api_hash`, Telegram session, database dump, proxy password, or downloaded media. The console has no login by default and should only be exposed on a trusted LAN. Enable `APP_AUTH_ENABLED=true` with a strong password, or protect the service with a reverse proxy, before exposing it to untrusted networks.
+Never commit a real `api_hash`, Telegram session, database dump, proxy password, or downloaded media. If you edit Compose directly on a deployment host, restore placeholders before committing. The console has no login by default and should only be exposed on a trusted LAN. Enable `APP_AUTH_ENABLED=true` with a strong password, or protect the service with a reverse proxy, before exposing it to untrusted networks.
 
 ## Development Check
 

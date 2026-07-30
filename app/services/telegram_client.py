@@ -6,13 +6,14 @@ from app.config import Settings
 
 
 def make_client(settings: Settings) -> TelegramClient:
-    if not settings.telegram_api_id or not settings.telegram_api_hash:
+    api_id, api_hash = settings.telegram_credentials
+    if not api_id or not api_hash:
         raise RuntimeError("Telegram API ID and API hash are not configured")
     settings.ensure_directories()
     return TelegramClient(
         str(settings.session_path),
-        settings.telegram_api_id,
-        settings.telegram_api_hash,
+        api_id,
+        api_hash,
         proxy=settings.proxy_tuple,
     )
 

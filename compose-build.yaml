@@ -1,0 +1,138 @@
+# Build the image from source and run the full stack in one step:
+#   docker compose -f compose-build.yaml up -d --build
+# Build and push the image to Docker Hub:
+#   docker compose -f compose-build.yaml build
+#   docker compose -f compose-build.yaml push
+
+x-app-build: &app-build
+  build: .
+  image: stevensign/tg-media-archiver:latest
+
+x-app-environment: &app-environment
+  APP_PORT: "8080"
+  APP_AUTH_ENABLED: "false"
+  APP_USERNAME: "admin"
+  APP_PASSWORD: "change-this-before-starting"
+  LOG_LEVEL: "INFO"
+
+  POSTGRES_HOST: "postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DATABASE: "tg_media_archiver"
+  POSTGRES_USER: "tg_media_archiver"
+  POSTGRES_PASSWORD: "tg_media_archiver"
+  POSTGRES_SSL: "disable"
+  POSTGRES_POOL_SIZE: "4"
+  POSTGRES_MAX_OVERFLOW: "0"
+
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ""
+  REDIS_DATABASE: "3"
+
+  # Optional fallback. The web console can save api_id/api_hash into /app/data/telegram_api.json.
+  TELEGRAM_API_ID: "0"
+  TELEGRAM_API_HASH: ""
+  TELEGRAM_SESSION_NAME: "archive"
+
+  MEDIA_ROOT: "/media"
+  DATA_ROOT: "/app/data"
+  SYNC_INTERVAL_MINUTES: "10"
+  MAX_DOWNLOAD_CONCURRENCY: "2"
+  MAX_ACTIVE_CHANNELS: "1"
+  DOWNLOAD_DELAY_MIN_SECONDS: "0.4"
+  DOWNLOAD_DELAY_MAX_SECONDS: "1.2"
+  MEDIA_DOWNLOAD_TIMEOUT_SECONDS: "600"
+  MAX_RETRIES_PER_RUN: "3"
+  SYNC_LOCK_TTL_SECONDS: "900"
+  SYNC_JOB_TIMEOUT_SECONDS: "7200"
+  TELEGRAM_LOCK_TTL_SECONDS: "900"
+  TELEGRAM_LOCK_WAIT_SECONDS: "30"
+
+  # Supported values: socks4, socks5, http.
+  PROXY_ENABLED: "false"
+  PROXY_SCHEME: "http"
+  PROXY_HOST: "host.docker.internal"
+  PROXY_PORT: "7890"
+  PROXY_USERNAME: ""
+  PROXY_PASSWORD: ""
+
+x-app-volumes: &app-volumes
+  - ./data:/app/data
+  - ./media:/media
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tg-media-archiver-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "tg_media_archiver"
+      POSTGRES_USER: "tg_media_archiver"
+      POSTGRES_PASSWORD: "tg_media_archiver"
+    ports:
+      - "15432:5432"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tg_media_archiver -d tg_media_archiver"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: tg-media-archiver-redis
+    restart: unless-stopped
+    ports:
+      - "16379:6379"
+    volumes:
+      - ./data/redis:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    <<: *app-build
+    container_name: tg-media-archiver-migrate
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: *app-environment
+    command: ["alembic", "upgrade", "head"]
+
+  web:
+    <<: *app-build
+    container_name: tg-media-archiver-web
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment: *app-environment
+    volumes: *app-volumes
+    user: "0:0"
+    ports:
+      - "18080:8080"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    <<: *app-build
+    container_name: tg-media-archiver-worker
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment: *app-environment
+    volumes: *app-volumes
+    user: "0:0"
+    command: ["arq", "app.worker.WorkerSettings"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote_plus
@@ -119,12 +120,39 @@ class Settings(BaseSettings):
         return self.data_root / "sessions" / self.telegram_session_name
 
     @property
+    def telegram_api_config_path(self) -> Path:
+        return self.data_root / "telegram_api.json"
+
+    @property
     def telegram_lock_key(self) -> str:
         return f"tg-media-archiver:telegram-session:{self.telegram_session_name}"
 
     @property
     def telegram_api_configured(self) -> bool:
-        return bool(self.telegram_api_id and self.telegram_api_hash)
+        api_id, api_hash = self.telegram_credentials
+        return bool(api_id and api_hash)
+
+    @property
+    def telegram_credentials(self) -> tuple[int, str]:
+        """Return Telegram API credentials from env or the persisted web-console config."""
+        if self.telegram_api_id and self.telegram_api_hash:
+            return self.telegram_api_id, self.telegram_api_hash
+        try:
+            payload = json.loads(self.telegram_api_config_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return 0, ""
+        try:
+            api_id = int(payload.get("api_id") or 0)
+        except (TypeError, ValueError):
+            api_id = 0
+        api_hash = str(payload.get("api_hash") or "").strip()
+        return api_id, api_hash
+
+    def save_telegram_credentials(self, api_id: int, api_hash: str) -> None:
+        """Persist credentials supplied from the web console for reuse by web and worker."""
+        self.ensure_directories()
+        payload = {"api_id": api_id, "api_hash": api_hash.strip()}
+        self.telegram_api_config_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     @property
     def proxy_tuple(self):

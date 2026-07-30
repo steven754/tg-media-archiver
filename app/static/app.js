@@ -48,7 +48,7 @@ function renderChannels(channels) {
   }
   tbody.innerHTML = channels.map((channel) => `
     <tr>
-      <td><span class="channel-title">${escapeHtml(channel.title)}</span><span class="channel-ref">${escapeHtml(channel.chat_ref)}</span></td>
+      <td><span class="channel-title">${escapeHtml(channel.title)}</span><span class="channel-ref">${escapeHtml(channel.chat_ref)} · ${channel.sync_comments ? "含评论区" : "仅频道"}</span></td>
       <td><span class="channel-ref">${escapeHtml(channel.folder_name)}</span></td>
       <td>${channel.start_mode === "all" ? "全部历史" : channel.start_mode === "now" ? "从现在开始" : `${channel.start_date}之后`}</td>
       <td>${renderProgress(channel.progress)}</td>
@@ -73,7 +73,10 @@ function renderProgress(progress) {
   const fileProgress = progress.current_file_name
     ? `<span class="progress-file" title="${escapeHtml(progress.current_file_name)}">文件 ${escapeHtml(progress.current_file_name)} · ${formatBytes(fileDownloaded)}/${formatBytes(fileTotal)}${fileTotal ? ` · ${filePercent.toFixed(1)}%` : ""}</span>`
     : '<span class="progress-file">等待下一媒体文件</span>';
-  return `<div class="progress"><div class="progress-track"><div class="progress-value" style="width:${percent}%"></div></div><span class="progress-text">消息 ${progress.processed_count}/${total} · ${percent}%</span>${fileProgress}</div>`;
+  const commentProgress = Number(progress.comment_processed_count || 0)
+    ? `<span class="progress-file">评论 ${progress.comment_processed_count} · 下载 ${progress.comment_downloaded_count} · 失败 ${progress.comment_failed_count}</span>`
+    : "";
+  return `<div class="progress"><div class="progress-track"><div class="progress-value" style="width:${percent}%"></div></div><span class="progress-text">消息 ${progress.processed_count}/${total} · ${percent}%</span>${commentProgress}${fileProgress}</div>`;
 }
 
 function renderRuns(runs) {
@@ -82,7 +85,7 @@ function renderRuns(runs) {
   root.innerHTML = runs.map((run) => `
     <div class="run">
       <div><div class="run-title">${escapeHtml(run.channel_title || "已删除频道")}</div><div class="run-time">${formatTime(run.started_at)} · ${{ manual: "手动", manual_retry: "手动重试", scheduled: "定时" }[run.trigger] || run.trigger}</div></div>
-      <div class="run-stats">进度 ${run.processed_count}/${run.total_count ?? "?"} · 下载 ${run.downloaded_count} · 失败 ${run.failed_count}</div>
+      <div class="run-stats">主消息 ${run.processed_count}/${run.total_count ?? "?"} · 评论 ${run.comment_processed_count || 0} · 下载 ${run.downloaded_count} · 失败 ${run.failed_count}</div>
       <div class="run-status ${run.status}" title="${escapeHtml(run.error || "")}">${statusDot(run.status)}</div>
     </div>`).join("");
 }
@@ -93,7 +96,7 @@ function renderFailures(failures) {
   tbody.innerHTML = failures.map((failure) => `
     <tr>
       <td><span class="channel-title">${escapeHtml(failure.channel_title)}</span><span class="channel-ref">${escapeHtml(failure.relative_path)}</span></td>
-      <td><span class="channel-ref">${failure.telegram_message_id}</span></td>
+      <td><span class="channel-ref">${failure.telegram_message_id} · ${failure.source_type === "comment" ? "评论" : "频道"}</span></td>
       <td>${failure.media_type === "photo" ? "图片" : "视频"}</td>
       <td>${failure.retry_count} 次<span class="channel-ref">${failure.next_retry_at ? `自动：${formatTime(failure.next_retry_at)}` : "等待手动重试"}</span></td>
       <td title="${escapeHtml(failure.error || "")}"><span class="channel-ref">${escapeHtml(failure.error || "未知错误")}</span></td>
@@ -120,7 +123,7 @@ async function refresh() {
     $("#metric-substatus").textContent = "API与队列已连接";
     const telegramState = $("#telegram-state");
     const proxyLabel = telegram.proxy_enabled ? ` · ${String(telegram.proxy_scheme || "").toUpperCase()}代理已启用` : " · 直连";
-    telegramState.textContent = (telegram.connected ? "Telegram账号已连接" : telegram.session_present ? "已检测到Telegram会话" : telegram.configured ? "Telegram账号未连接" : "未配置Telegram API") + proxyLabel;
+    telegramState.textContent = (telegram.connected ? "Telegram账号已连接" : telegram.session_present ? "已检测到Telegram会话" : telegram.configured ? "Telegram API已保存" : "未连接Telegram API") + proxyLabel;
     telegramState.className = `connection-state ${telegram.connected || telegram.session_present ? "connected" : "error"}`;
     applyTelegramLoginAvailability();
     renderChannels(channels); renderRuns(dashboard.runs); renderFailures(failures);
@@ -133,10 +136,8 @@ async function refresh() {
 
 $("#open-channel").addEventListener("click", () => { $("#channel-error").textContent = ""; $("#channel-dialog").showModal(); });
 function applyTelegramLoginAvailability() {
-  const configured = Boolean(state.telegram?.configured);
-  $("#telegram-api-hint").classList.toggle("is-hidden", configured);
-  $("#send-code").disabled = !configured || state.loginRequestInFlight;
-  $("#verify-code").disabled = !configured || state.loginVerifyInFlight;
+  $("#send-code").disabled = state.loginRequestInFlight;
+  $("#verify-code").disabled = state.loginVerifyInFlight;
 }
 
 $("#open-login").addEventListener("click", () => { $("#login-error").textContent = ""; applyTelegramLoginAvailability(); $("#login-dialog").showModal(); });
@@ -173,6 +174,7 @@ $("#available-channels").addEventListener("change", (event) => {
 $("#save-channel").addEventListener("click", async () => {
   const form = $("#channel-form"); const values = Object.fromEntries(new FormData(form));
   values.enabled = form.elements.enabled.checked;
+  values.sync_comments = form.elements.sync_comments.checked;
   if (!values.folder_name) delete values.folder_name;
   if (values.start_mode !== "date") delete values.start_date;
   try { await api("/api/channels", { method: "POST", body: JSON.stringify(values) }); $("#channel-dialog").close(); form.reset(); toast("频道已创建，点击立即同步即可开始归档"); await refresh(); }
@@ -180,18 +182,23 @@ $("#save-channel").addEventListener("click", async () => {
 });
 
 $("#send-code").addEventListener("click", async () => {
-  if (!state.telegram?.configured || state.loginRequestInFlight) return;
+  if (state.loginRequestInFlight) return;
   const button = $("#send-code");
-  const phone = $("#login-form").elements.phone.value.trim();
+  const form = $("#login-form");
+  const apiId = Number(form.elements.api_id.value.trim());
+  const apiHash = form.elements.api_hash.value.trim();
+  const phone = form.elements.phone.value.trim();
+  if (!Number.isInteger(apiId) || apiId <= 0) { $("#login-error").textContent = "请先填写有效的 App api_id。"; return; }
+  if (!apiHash) { $("#login-error").textContent = "请先填写 App api_hash。"; return; }
   if (!phone) { $("#login-error").textContent = "请先填写包含国家区号的手机号。"; return; }
   state.loginRequestInFlight = true; button.textContent = "发送中..."; applyTelegramLoginAvailability();
-  try { const result = await api("/api/telegram/request-code", { method: "POST", body: JSON.stringify({ phone }) }); $("#login-error").textContent = result.delivery || "验证码已发送，请填写后确认连接。"; }
+  try { const result = await api("/api/telegram/request-code", { method: "POST", body: JSON.stringify({ api_id: apiId, api_hash: apiHash, phone }) }); $("#login-error").textContent = result.delivery || "验证码已发送，请填写后确认连接。"; await refresh(); }
   catch (error) { $("#login-error").textContent = error.message; }
   finally { state.loginRequestInFlight = false; button.textContent = "发送验证码"; applyTelegramLoginAvailability(); }
 });
 
 $("#verify-code").addEventListener("click", async () => {
-  if (!state.telegram?.configured || state.loginVerifyInFlight) return;
+  if (state.loginVerifyInFlight) return;
   const button = $("#verify-code");
   const values = Object.fromEntries(new FormData($("#login-form")));
   if (!values.password) delete values.password;
